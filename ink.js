@@ -6,6 +6,9 @@ const validId = id => typeof id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(id)
 const clean = label => String(label ?? "").replace(/\s+/gu," ").trim().slice(0,80);
 const allowed = user => user?.id === game.user.id || game.user.isGM;
 const clamp = (n, min, max) => Math.max(min, Math.min(n, max));
+const MIN_SIZE = 25, MAX_SIZE = 200;
+// Sizes are percentages of the previous zoom-aware marker size. Old flags have no size.
+const percent = n => Number.isFinite(n) ? clamp(Math.round(n / 5) * 5, MIN_SIZE, MAX_SIZE) : 100;
 const bucket = scene => "map" + scene;
 const keyOf = mark => mark.user.id + ":" + mark.id;
 function valid(m) {
@@ -24,7 +27,7 @@ function el(tag, cls, parent, text) {
 }
 
 let session;
-let last = { type: "camp", color: "umber" };
+let last = { type: "camp", color: "umber", size: 100 };
 const toggle = () => { if (!session) return false; session.toggle(); return true; };
 
 Hooks.once("init", () => {
@@ -69,10 +72,11 @@ class MapInk {
     listen(window,"pointermove",e=>this.move(e));
     listen(window,"pointerdown",e=>this.down(e));
     listen(window,"pointerup",e=>this.up(e));
+    listen(window,"dblclick",e=>this.doubleClick(e));
     listen(window,"pointercancel",()=>{ if (this.drag) this.close(); });
     listen(window,"pointerout",e=>{ if (!e.relatedTarget) this.hover(null); });
     listen(window,"keydown",e=>{
-      if (e.key==="Escape" && this.active) { e.preventDefault(); e.stopImmediatePropagation(); this.close(); }
+      if (e.key==="Escape" && (this.active || this.drag)) { e.preventDefault(); e.stopImmediatePropagation(); this.close(); }
     });
     this.refresh();
   }
@@ -109,7 +113,7 @@ class MapInk {
       if (!data || typeof data !== "object") continue;
       for (const [id,value] of Object.entries(data)) {
         if (!validId(id) || !valid(value)) continue;
-        const mark = {id,user,x:value.x,y:value.y,type:value.type,color:value.color,label:clean(value.label)};
+        const mark = {id,user,x:value.x,y:value.y,type:value.type,color:value.color,label:clean(value.label),size:percent(value.size)};
         mark.node = el("div","ei-mark",this.layer);
         mark.node.append(drawing(mark.type,mark.color));
         this.marks.push(mark);
@@ -131,12 +135,14 @@ class MapInk {
     const c=this.c;
     const size = c.dimensions?.size || 100;
     const zoom = c.stage?.scale?.x || 1;
-    this.size = clamp(size * zoom * 0.73, 24, 68);
-    this.layer.style.setProperty("--ei-size",this.size+"px");
-    if (this.ghost) this.ghost.style.width=this.size+"px";
+    const base = clamp(size * zoom * 0.73, 24, 68);
+    if (this.ghost) this.ghost.style.width=base*this.draft.size/100+"px";
     for (const m of this.marks) {
+      const selected=Boolean(this.edit && keyOf(m)===keyOf(this.edit));
+      m.pixels=base*(selected && this.panel ? this.scale : m.size)/100;
+      m.node.style.width=m.pixels+"px";
       if (this.drag?.m !== m || !this.drag.moved) this.put(m,c.clientCoordinatesFromCanvas({x:m.x,y:m.y}));
-      m.node.classList.toggle("ei-selected", Boolean(this.edit && keyOf(m)===keyOf(this.edit)));
+      m.node.classList.toggle("ei-selected",selected);
     }
     this.hover(null);
   }
@@ -145,10 +151,10 @@ class MapInk {
     m.node.style.transform = "translate3d("+point.x+"px,"+point.y+"px,0) translate(-50%,-50%)";
   }
   hit(e) {
-    let best=null, dist=this.size*0.49;
+    let best=null, dist=Infinity;
     for (const m of this.marks) {
       const d=Math.hypot(m.pos.x-e.clientX,m.pos.y-e.clientY);
-      if (d<=dist) { best=m; dist=d; }
+      if (d<=Math.max(8,m.pixels*0.49) && d<=dist) { best=m; dist=d; }
     }
     return best;
   }
@@ -163,9 +169,9 @@ class MapInk {
     el("div","ei-caption",this.tip,m.label || signs[m.type][0]);
     el("div","ei-by",this.tip,m.user.name);
     const w=this.tip.offsetWidth, h=this.tip.offsetHeight;
-    const y=m.pos.y-this.size/2-9-h;
+    const y=m.pos.y-m.pixels/2-9-h;
     this.tip.style.left=clamp(m.pos.x-w/2,4,innerWidth-w-4)+"px";
-    this.tip.style.top=(y<4 ? m.pos.y+this.size/2+8 : y)+"px";
+    this.tip.style.top=(y<4 ? m.pos.y+m.pixels/2+8 : y)+"px";
   }
   point(e) {
     const p=this.c.canvasCoordinatesFromClient({x:e.clientX,y:e.clientY});
@@ -192,14 +198,24 @@ class MapInk {
       this.ghost.style.left=e.clientX+"px";
       this.ghost.style.top=e.clientY+"px";
     }
-    this.hover(onBoard && !this.ghost && !e.buttons ? this.hit(e) : null);
+    this.hover(onBoard && !this.ghost && !e.buttons && !e.altKey ? this.hit(e) : null);
+  }
+  doubleClick(e) {
+    if (e.target!==this.board || e.button!==0 || e.altKey || this.ghost || this.busy) return;
+    const m=this.hit(e);
+    if (!m || !allowed(m.user)) return;
+    e.stopImmediatePropagation();
+    e.preventDefault();
+    if (!this.edit || keyOf(m)!==keyOf(this.edit)) this.open(m);
   }
   down(e) {
-    if (!this.active || e.target!==this.board || e.button!==0 || e.isPrimary===false) return;
+    if (e.target!==this.board || e.button!==0 || e.isPrimary===false || e.altKey) return;
+    const m=this.ghost ? null : this.hit(e);
+    // Outside the palette only the owner's and GM's markers intercept a drag.
+    if (!this.active && (!m || !allowed(m.user))) return;
     e.stopImmediatePropagation();
     e.preventDefault();
     if (this.busy) return;
-    const m=this.ghost ? null : this.hit(e);
     if (m && !allowed(m.user)) {
       ui.notifications.info("Изменить эту метку могут её автор и ведущий.");
       return;
@@ -216,15 +232,18 @@ class MapInk {
     const point=e.target===this.board && this.point({clientX:e.clientX+g.dx, clientY:e.clientY+g.dy});
     if (!point) { this.layout(); ui.notifications.warn("Выбери точку внутри сцены."); return; }
     if (g.m) {
-      if (g.moved) this.save(g.m,point,g.m);
-      else this.open(g.m);
+      if (g.moved) {
+        const editing=this.edit && keyOf(this.edit)===keyOf(g.m);
+        this.save(editing ? this.edit : g.m,point,editing ? this.values() : g.m);
+      }
+      else if (this.panel && (!this.edit || keyOf(this.edit)!==keyOf(g.m))) this.open(g.m);
     } else if (this.ghost || !this.edit) {
       this.save(this.edit,point,this.ghost ? this.draft : this.values());
     }
   }
 
   values() {
-    return {type:this.type,color:this.color,label:clean(this.input.value)};
+    return {type:this.type,color:this.color,label:clean(this.input.value),size:this.scale};
   }
   async save(original,point,data) {
     if (this.busy || !this.alive) return;
@@ -233,7 +252,8 @@ class MapInk {
     const id=original?.id ?? foundry.utils.randomID();
     const prefix=bucket(this.scene);
     const current=user.getFlag(ID,prefix)?.[id];
-    if (original && (!current || ["label","color","type","x","y"].some(k=>current[k]!==original[k]))) {
+    if (original && (!current || percent(current.size)!==original.size ||
+        ["label","color","type","x","y"].some(k=>current[k]!==original[k]))) {
       ui.notifications.warn("Метка уже изменилась. Открой её заново."); this.close(); this.refresh(); return;
     }
     // Keep an exactly overlapping icon from masking a different user's mark.
@@ -244,12 +264,12 @@ class MapInk {
       return;
     }
     const update=data
-      ? {["flags."+ID+"."+prefix+"."+id]:{x:point.x,y:point.y,type:data.type,color:data.color,label:clean(data.label)}}
+      ? {["flags."+ID+"."+prefix+"."+id]:{x:point.x,y:point.y,type:data.type,color:data.color,label:clean(data.label),size:percent(data.size)}}
       : {["flags."+ID+"."+prefix+".-="+id]:null};
     this.busy=true;
     try {
       await user.update(update);
-      if (data) last={type:data.type,color:data.color};
+      if (data && !original) last={type:data.type,color:data.color,size:percent(data.size)};
       if (this.alive) { this.close(); this.refresh(); }
     } catch (error) {
       console.error(ID,error);
@@ -278,10 +298,12 @@ class MapInk {
   }
 
   open(mark=null) {
+    if (mark && !allowed(mark.user)) return;
     this.close();
     this.edit=mark;
     this.type=(mark ?? last).type;
     this.color=(mark ?? last).color;
+    this.scale=(mark ?? last).size;
     const box=this.panel=el("form","ei-panel",document.body);
     box.setAttribute("aria-label",TITLE);
     box.autocomplete="off";
@@ -335,6 +357,24 @@ class MapInk {
       b.setAttribute("aria-label",title); b.style.setProperty("--ei-ink",value);
     }
     tint(this.color);
+    const sizing=el("div","ei-sizing",body);
+    const sizeLabel=el("label","ei-label",sizing,"Размер");
+    const slider=el("input","",sizing);
+    slider.type="range"; slider.min=MIN_SIZE; slider.max=MAX_SIZE; slider.step=5;
+    slider.id=sizeLabel.htmlFor="ei-marker-size";
+    slider.value=this.scale;
+    const reset=button(sizing,"ei-reset",this.scale+"%",()=>{
+      slider.value=100;
+      slider.oninput();
+    });
+    reset.title="Вернуть 100%";
+    slider.oninput=()=>{
+      this.scale=percent(slider.valueAsNumber);
+      reset.textContent=this.scale+"%";
+      slider.setAttribute("aria-valuetext",reset.textContent);
+      if (this.edit) this.layout();
+    };
+    slider.setAttribute("aria-valuetext",reset.textContent);
     const label=el("label","ei-label",body,"Подпись при наведении");
     const input=this.input=el("input","",label);
     input.type="text"; input.maxLength=80; input.placeholder=signs[this.type][0]; input.value=mark?.label ?? "";
@@ -352,7 +392,7 @@ class MapInk {
       del.innerHTML='<i class="fa-solid fa-trash-can"></i>';
     }
     el("div","ei-help",body,mark ? "Видна всем · Автор — "+mark.user.name :
-      "Видно всем. Чтобы изменить метку, нажми на неё на карте. Чтобы перенести — перетащи.");
+      "Видно всем. Двойной щелчок по знаку открывает редактор. Для переноса перетащи знак.");
     this.positionPanel();
     this.layout();
   }

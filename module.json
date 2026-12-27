@@ -2,7 +2,7 @@
   "id": "escann-ink",
   "title": "Escann Ink — Метки на сцене",
   "description": "Общие рукописные метки с подписями при наведении. Перо в инструментах токенов или Shift+M.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "compatibility": { "minimum": "14", "verified": "14" },
   "authors": [{ "name": "Анбеннар — Ветра Судьбы" }],
   "esmodules": ["ink.js"],
@@ -10,5 +10,5 @@
   "readme": "README.md",
   "url": "https://github.com/Excors13/escann-ink",
   "manifest": "https://github.com/Excors13/escann-ink/releases/latest/download/module.json",
-  "download": "https://github.com/Excors13/escann-ink/releases/download/v1.0.0/escann-ink.zip"
+  "download": "https://github.com/Excors13/escann-ink/releases/download/v1.0.1/escann-ink.zip"
 }
