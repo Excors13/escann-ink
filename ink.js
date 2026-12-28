@@ -4,18 +4,49 @@ const ID = "escann-ink";
 const TITLE = "Метки на карте";
 const validId = id => typeof id === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(id);
 const clean = label => String(label ?? "").replace(/\s+/gu," ").trim().slice(0,80);
-const allowed = user => user?.id === game.user.id || game.user.isGM;
+const allowed = user => !!user && (!user.isGM || game.user.isGM);
+const canDelete = user => user?.id === game.user.id || game.user.isGM;
 const clamp = (n, min, max) => Math.max(min, Math.min(n, max));
 const MIN_SIZE = 25, MAX_SIZE = 200;
 // Sizes are percentages of the previous zoom-aware marker size. Old flags have no size.
 const percent = n => Number.isFinite(n) ? clamp(Math.round(n / 5) * 5, MIN_SIZE, MAX_SIZE) : 100;
 const bucket = scene => "map" + scene;
+const edits = scene => "edits" + scene;
+const editKey = (user,id) => user.id.length+"_"+user.id+"_"+id;
 const keyOf = mark => mark.user.id + ":" + mark.id;
 function valid(m) {
   return m && Number.isFinite(m.x) && Number.isFinite(m.y)
     && typeof m.type === "string" && Object.hasOwn(signs,m.type)
     && typeof m.color === "string" && Object.hasOwn(inks,m.color)
     && typeof m.label === "string";
+}
+
+// Other players can write only their own User flags. Keep one snapshot per
+// editor and mark. Only a live base mark can be edited, never a GM mark.
+function sharedEdits(scene) {
+  const latest=new Map();
+  for (const editor of game.users) {
+    const data=editor.getFlag(ID,edits(scene));
+    if (!data || typeof data!=="object") continue;
+    for (const [k,v] of Object.entries(data)) {
+      if (!valid(v) || !Number.isSafeInteger(v.rev) || v.rev<1) continue;
+      const prev=latest.get(k);
+      // Resolve simultaneous saves consistently regardless of user order.
+      if (!prev || v.rev>prev.value.rev || (v.rev===prev.value.rev && editor.id>prev.editor)) {
+        latest.set(k,{value:v,editor:editor.id});
+      }
+    }
+  }
+  return latest;
+}
+
+function resolveMark(user,id,base,latest) {
+  if (!valid(base)) return null;
+  const shared=!user.isGM && latest.get(editKey(user,id));
+  const useEdit=shared && shared.value.rev>(base.rev??0);
+  const v=useEdit ? shared.value : base;
+  return {id,user,x:v.x,y:v.y,type:v.type,color:v.color,label:clean(v.label),size:percent(v.size),
+    rev:v.rev??0,editor:useEdit?shared.editor:user.id};
 }
 
 function el(tag, cls, parent, text) {
@@ -51,7 +82,7 @@ Hooks.on("canvasReady", c => {
 Hooks.on("canvasTearDown", () => { session?.destroy(); session = null; });
 Hooks.on("canvasPan", () => session?.schedule());
 Hooks.on("updateUser", (_user, changes) => {
-  if (changes.flags || changes.name || Object.keys(changes).some(k => k.startsWith("flags."))) session?.refresh();
+  if (changes.flags || changes.role!==undefined || Object.keys(changes).some(k => k.startsWith("flags."))) session?.refresh();
 });
 Hooks.on("deleteUser", () => session?.refresh());
 Hooks.on("createUser", () => session?.refresh());
@@ -107,22 +138,24 @@ class MapInk {
     this.hover(null);
     this.layer.replaceChildren();
     this.marks = [];
-    // Each user owns a separate namespace. Foundry syncs their flags, including offline authors.
+    const latest=sharedEdits(this.scene);
     for (const user of game.users) {
       const data = user.getFlag(ID,bucket(this.scene));
       if (!data || typeof data !== "object") continue;
       for (const [id,value] of Object.entries(data)) {
-        if (!validId(id) || !valid(value)) continue;
-        const mark = {id,user,x:value.x,y:value.y,type:value.type,color:value.color,label:clean(value.label),size:percent(value.size)};
+        if (!validId(id)) continue;
+        const mark=resolveMark(user,id,value,latest);
+        if (!mark) continue;
         mark.node = el("div","ei-mark",this.layer);
         mark.node.append(drawing(mark.type,mark.color));
         this.marks.push(mark);
       }
     }
-    if (this.edit && !this.marks.some(m=>keyOf(m)===keyOf(this.edit))) this.close();
+    if (this.edit && (!allowed(this.edit.user) || !this.marks.some(m=>keyOf(m)===keyOf(this.edit)))) this.close();
     if (this.drag?.m) {
       const current=this.marks.find(m=>keyOf(m)===keyOf(this.drag.m));
-      if (!current || current.x!==this.drag.m.x || current.y!==this.drag.m.y) this.drag=null;
+      if (!current || !allowed(current.user) || current.rev!==this.drag.m.rev || current.editor!==this.drag.m.editor ||
+          current.x!==this.drag.m.x || current.y!==this.drag.m.y) this.drag=null;
       else this.drag.m=current;
     }
     this.layout();
@@ -167,7 +200,6 @@ class MapInk {
     m.node.classList.add("ei-hover");
     this.tip.replaceChildren();
     el("div","ei-caption",this.tip,m.label || signs[m.type][0]);
-    el("div","ei-by",this.tip,m.user.name);
     const w=this.tip.offsetWidth, h=this.tip.offsetHeight;
     const y=m.pos.y-m.pixels/2-9-h;
     this.tip.style.left=clamp(m.pos.x-w/2,4,innerWidth-w-4)+"px";
@@ -211,13 +243,13 @@ class MapInk {
   down(e) {
     if (e.target!==this.board || e.button!==0 || e.isPrimary===false || e.altKey) return;
     const m=this.ghost ? null : this.hit(e);
-    // Outside the palette only the owner's and GM's markers intercept a drag.
+    // Let clicks through to the board for protected GM markers.
     if (!this.active && (!m || !allowed(m.user))) return;
     e.stopImmediatePropagation();
     e.preventDefault();
     if (this.busy) return;
     if (m && !allowed(m.user)) {
-      ui.notifications.info("Изменить эту метку могут её автор и ведущий.");
+      ui.notifications.info("Эту метку может изменить только ведущий.");
       return;
     }
     this.drag={m,pointerId:e.pointerId,x:e.clientX,y:e.clientY,
@@ -248,11 +280,11 @@ class MapInk {
   async save(original,point,data) {
     if (this.busy || !this.alive) return;
     const user=original?.user ?? game.user;
-    if (!allowed(user)) return;
+    if (!allowed(user) || (!data && !canDelete(user))) return;
     const id=original?.id ?? foundry.utils.randomID();
     const prefix=bucket(this.scene);
-    const current=user.getFlag(ID,prefix)?.[id];
-    if (original && (!current || percent(current.size)!==original.size ||
+    const current=original && resolveMark(user,id,user.getFlag(ID,prefix)?.[id],sharedEdits(this.scene));
+    if (original && (!current || current.rev!==original.rev || current.editor!==original.editor || current.size!==original.size ||
         ["label","color","type","x","y"].some(k=>current[k]!==original[k]))) {
       ui.notifications.warn("Метка уже изменилась. Открой её заново."); this.close(); this.refresh(); return;
     }
@@ -263,12 +295,14 @@ class MapInk {
       ui.notifications.warn("Здесь уже есть метка. Поставь новую чуть в стороне.");
       return;
     }
+    const direct=canDelete(user);
+    const path=direct ? prefix+"."+id : edits(this.scene)+"."+editKey(user,id);
     const update=data
-      ? {["flags."+ID+"."+prefix+"."+id]:{x:point.x,y:point.y,type:data.type,color:data.color,label:clean(data.label),size:percent(data.size)}}
+      ? {["flags."+ID+"."+path]:{x:point.x,y:point.y,type:data.type,color:data.color,label:clean(data.label),size:percent(data.size),rev:(current?.rev??0)+1}}
       : {["flags."+ID+"."+prefix+".-="+id]:null};
     this.busy=true;
     try {
-      await user.update(update);
+      await (direct ? user : game.user).update(update);
       if (data && !original) last={type:data.type,color:data.color,size:percent(data.size)};
       if (this.alive) { this.close(); this.refresh(); }
     } catch (error) {
@@ -384,6 +418,8 @@ class MapInk {
     box.onsubmit=e=>{ e.preventDefault(); if (mark) this.save(mark,mark,this.values()); else this.place(); };
     if (mark) {
       button(footer,"ei-move","Перенести",()=>this.place());
+    }
+    if (mark && canDelete(mark.user)) {
       const del=button(footer,"ei-delete","",()=>{
         if (del.dataset.confirm) this.save(mark,null,null);
         else {del.dataset.confirm="1";del.textContent="Точно?";del.title="Подтвердить удаление";}
@@ -391,7 +427,7 @@ class MapInk {
       del.title="Удалить"; del.setAttribute("aria-label","Удалить");
       del.innerHTML='<i class="fa-solid fa-trash-can"></i>';
     }
-    el("div","ei-help",body,mark ? "Видна всем · Автор — "+mark.user.name :
+    el("div","ei-help",body,mark ? "Видна всем." :
       "Видно всем. Двойной щелчок по знаку открывает редактор. Для переноса перетащи знак.");
     this.positionPanel();
     this.layout();

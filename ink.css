@@ -47,7 +47,6 @@
   text-align:center;
 }
 .ei-caption { font: 650 24px/1.13 EscannScript, cursive; white-space:pre-wrap; }
-.ei-by { margin:3px 0 0; font-size:12px; color:#684630; }
 .ei-panel, .ei-banner { pointer-events:auto; }
 .ei-panel {
   top:clamp(8px,11vh,96px);
